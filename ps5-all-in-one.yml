@@ -1,0 +1,223 @@
+name: PS5 stock check
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ps5-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install requests playwright
+          playwright install --with-deps chromium
+
+      - name: Write script and config
+        run: |
+          cat > ps5_notifier.py << 'PYEOF'
+          #!/usr/bin/env python3
+          """
+          PS5 stock notifier (Hyderabad 500084).
+
+          Setup:
+              pip install requests
+              pip install playwright && playwright install chromium   # only for JS-heavy sites (render: true)
+              # edit config.json (set ntfy_topic, paste product URLs)
+              python ps5_notifier.py --test    # sends a test alert to your phone
+              python ps5_notifier.py           # runs forever, checks every N minutes
+              python ps5_notifier.py --once    # single pass (for cron)
+
+          Phone alerts: install the free "ntfy" app, subscribe to your ntfy_topic.
+          Optional Telegram: set env vars TG_TOKEN and TG_CHAT.
+          """
+          import json
+          import os
+          import random
+          import sys
+          import time
+          from pathlib import Path
+
+          import requests
+
+          HERE = Path(__file__).parent
+          CONFIG = HERE / "config.json"
+          STATE = HERE / "state.json"
+          UA = (
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+          )
+
+          OUT_MARKERS = [
+              "out of stock", "sold out", "currently unavailable", "notify me",
+              "temporarily unavailable", "coming soon", "currently out of stock",
+          ]
+          IN_MARKERS = ["add to cart", "buy now", "add to bag", "buy it now", "add-to-cart-button"]
+
+
+          def fetch_html(url, render=False):
+              if render:
+                  from playwright.sync_api import sync_playwright
+
+                  with sync_playwright() as p:
+                      browser = p.chromium.launch()
+                      page = browser.new_context(user_agent=UA, locale="en-IN").new_page()
+                      page.goto(url, wait_until="networkidle", timeout=45000)
+                      html = page.content()
+                      browser.close()
+                      return html
+              r = requests.get(
+                  url,
+                  headers={"User-Agent": UA, "Accept-Language": "en-IN,en;q=0.9"},
+                  timeout=25,
+              )
+              r.raise_for_status()
+              return r.text
+
+
+          def dig(data, path):
+              for key in path.split("."):
+                  data = data[int(key)] if isinstance(data, list) else data[key]
+              return data
+
+
+          def check(item, pincode):
+              """Returns True (in stock), False (out of stock) or None (can't tell)."""
+              if item.get("type", "online") == "api":
+                  # Store-level (offline) stock via a JSON endpoint you captured from the
+                  # retailer's site (browser DevTools > Network). {pincode} is substituted.
+                  sub = lambda s: s.replace("{pincode}", pincode)
+                  body = item.get("body")
+                  r = requests.request(
+                      item.get("method", "GET"),
+                      sub(item["url"]),
+                      headers={"User-Agent": UA, **item.get("headers", {})},
+                      json=json.loads(sub(json.dumps(body))) if body else None,
+                      timeout=25,
+                  )
+                  r.raise_for_status()
+                  value = str(dig(r.json(), item["path"])).lower()
+                  return value in [str(v).lower() for v in item["in_stock_values"]]
+
+              html = fetch_html(item["url"], item.get("render", False)).lower()
+              outs = [m.lower() for m in item.get("out_markers", OUT_MARKERS)]
+              ins = [m.lower() for m in item.get("in_markers", IN_MARKERS)]
+              if any(m in html for m in outs):
+                  return False
+              if any(m in html for m in ins):
+                  return True
+              return None
+
+
+          def notify(cfg, title, msg, url):
+              topic = os.getenv("NTFY_TOPIC") or cfg.get("ntfy_topic")
+              if topic:
+                  requests.post(
+                      f"https://ntfy.sh/{topic}",
+                      data=msg.encode("utf-8"),
+                      headers={"Title": title, "Click": url, "Priority": "urgent", "Tags": "video_game"},
+                      timeout=15,
+                  )
+              token, chat = os.getenv("TG_TOKEN"), os.getenv("TG_CHAT")
+              if token and chat:
+                  requests.post(
+                      f"https://api.telegram.org/bot{token}/sendMessage",
+                      data={"chat_id": chat, "text": f"{title}\n{msg}\n{url}"},
+                      timeout=15,
+                  )
+
+
+          def run_once(cfg, state):
+              for item in cfg["items"]:
+                  if not item.get("enabled", True) or item["url"].startswith("PASTE"):
+                      continue
+                  name = item["name"]
+                  try:
+                      status = check(item, cfg["pincode"])
+                  except Exception as e:  # keep going if one site fails
+                      print(f"[warn] {name}: {e}")
+                      continue
+                  label = "IN STOCK" if status else ("unknown" if status is None else "out")
+                  print(f"{time.strftime('%H:%M:%S')}  {name}: {label}")
+                  if status and state.get(name) is not True:
+                      notify(cfg, "PS5 in stock!", f"{name} ({cfg['city']} {cfg['pincode']})", item["url"])
+                  if status is not None:
+                      state[name] = status
+                  time.sleep(random.uniform(2, 6))
+              STATE.write_text(json.dumps(state, indent=2))
+
+
+          def main():
+              cfg = json.loads(CONFIG.read_text())
+              if "--test" in sys.argv:
+                  notify(cfg, "PS5 notifier test", "If you see this, alerts work.", "https://www.playstation.com")
+                  print("Test alert sent.")
+                  return
+              state = json.loads(STATE.read_text()) if STATE.exists() else {}
+              if "--once" in sys.argv:
+                  run_once(cfg, state)
+                  return
+              interval = max(3, cfg.get("interval_minutes", 5))
+              while True:
+                  run_once(cfg, state)
+                  time.sleep(interval * 60 + random.uniform(0, 45))
+
+
+          if __name__ == "__main__":
+              main()
+
+          PYEOF
+          cat > config.json << 'CFGEOF'
+          {
+            "city": "Hyderabad",
+            "pincode": "500084",
+            "interval_minutes": 5,
+            "ntfy_topic": "",
+            "items": [
+              { "name": "Amazon.in - PS5 Slim", "type": "online", "url": "https://www.amazon.in/dp/B0GNMKL3VP" },
+              { "name": "Flipkart - PS5 Slim Disc", "type": "online", "url": "https://www.flipkart.com/sony-cfi-2008a01x-1024-gb/p/itm6227b49e2a7bb", "render": true },
+              { "name": "Flipkart - PS5 Slim Digital", "type": "online", "url": "https://flipkart.com/sony-playstation5-digital-slim-cfi-2008b01-1-tb/p/itmfb5be3687378c", "render": true },
+              { "name": "Reliance Digital - PS5 Slim Disc", "type": "online", "url": "https://www.reliancedigital.in/sony-playstation-ps5-slim-console/p/494410332", "render": true },
+              { "name": "Reliance Digital - PS5 Slim Digital", "type": "online", "url": "https://www.reliancedigital.in/sony-playstation-ps5-slim-digital-console/p/494410333", "render": true },
+              { "name": "Vijay Sales - PS5 Slim Disc (also store pickup)", "type": "online", "url": "https://www.vijaysales.com/p/227607/sony-playstation-5-slim-disc-edition", "render": true },
+              { "name": "Vijay Sales - PS5 Slim Digital (also store pickup)", "type": "online", "url": "https://www.vijaysales.com/p/260756/sony-playstation-5-digital-edition-slim-console-video-game", "render": true },
+              { "name": "Croma - PS5 Digital (older model page)", "type": "online", "url": "https://www.croma.com/sony-ps5-digital-edition-gaming-console-50668613-white-/p/265329", "render": true },
+              { "name": "Croma - PS5 Disc (older model page)", "type": "online", "url": "https://www.croma.com/sony-playstation-5-console-825-ssd-cfi-1208a-white-/p/267452", "render": true },
+              { "name": "Sony Center (ShopAtSC) - PS5", "type": "online", "url": "PASTE_PRODUCT_URL", "render": true },
+              { "name": "Games The Shop - PS5", "type": "online", "url": "PASTE_PRODUCT_URL" }
+            ]
+          }
+
+          CFGEOF
+
+      - name: Restore last-seen stock state
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: ps5-state-${{ github.run_id }}
+          restore-keys: ps5-state-
+
+      - name: Check stock
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: python ps5_notifier.py --once
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: ps5-state-${{ github.run_id }}
